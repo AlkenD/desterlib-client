@@ -12,3 +12,5 @@ build/
 vendor/
 
 .DS_Store
+
+.env
