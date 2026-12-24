@@ -54,7 +54,7 @@ function App() {
     tracks().some((t) => t.type === "sub" && t.selected);
 
   return (
-    <View class="flex-1">
+    <View class="flex-1 bg-black">
       <VlcPlayer
         ref={(n) => (player = n)}
         src="http://192.168.31.215:8096/Videos/2a71f2a17fb0fd246421dfc63626c15c/stream?static=true"
@@ -76,6 +76,8 @@ function App() {
           alignItems: "center",
           padding: 8,
           position: "absolute",
+          paddingTop: 40,
+          paddingLeft: 40,
         }}
       >
         <View
