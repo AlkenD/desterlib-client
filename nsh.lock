@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "dester-native",
+      "version": "0.1.0",
+      "path": "ext/dester-native",
+      "module": "dester/native"
+    }
+  ]
+}

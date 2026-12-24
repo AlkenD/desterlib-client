@@ -1,0 +1,11 @@
+{
+  "name": "dester",
+  "id": "com.example.dester",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "dester-native": {
+      "path": "ext/dester-native"
+    }
+  }
+}

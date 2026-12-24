@@ -1,0 +1,14 @@
+.nsh/
+target/
+# Debug symbols
+*.dSYM/
+*.bcsymbolmap
+
+# Xcode build artifacts
+DerivedData/
+build/
+
+# VLC libs
+vendor/
+
+.DS_Store
