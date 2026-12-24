@@ -1,8 +1,18 @@
 use std::{env, path::PathBuf};
 
 fn main() {
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rerun-if-changed=build.rs");
+
     let target = env::var("TARGET").unwrap();
+
+    // Android uses Java + libVLC AARs: nothing to compile or link here.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        return;
+    }
+
+    println!("cargo:rerun-if-changed=apple");
+
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
 
     let (slice, is_ios) = if target.contains("apple-ios") {
         let slice = if target.ends_with("-sim") {
