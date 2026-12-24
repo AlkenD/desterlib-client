@@ -26,3 +26,9 @@ fn components(components: &nsh_platform_ios::Components) {
 fn components(components: &nsh::Components) {
     android::register(components);
 }
+
+#[cfg(target_os = "windows")]
+#[native_components(windows)]
+fn components(components: &nsh_platform_windows::Components) {
+    windows::register(components);
+}
