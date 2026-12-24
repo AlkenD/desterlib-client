@@ -21,24 +21,31 @@
 // ─────────────────────────────────────────────────────────────
 
 @interface VlcBackend : NSObject <PlayerBackend, VLCMediaPlayerDelegate>
+
 @property(nonatomic, strong) PlayerView *view;
 @property(nonatomic, strong) VLCMediaPlayer *player;
 @property(nonatomic, assign) EmitFn emitFn;
 @property(nonatomic, assign) void *emitUser;
 @property(nonatomic, copy) NSString *src;
 
-// dedup state
+// Dedup state
 @property(nonatomic, assign) int lastTimeMs;
 @property(nonatomic, strong) NSNumber *lastDurationMs;
 @property(nonatomic, strong) NSNumber *lastVolume;
 @property(nonatomic, strong) NSNumber *lastMuted;
-@property(nonatomic, strong) NSNumber *lastSubtitleTrackID;
 
-// buffered values set before player.audio exists
+// Remembered for re-enabling subtitles
+@property(nonatomic, copy) NSString *lastSubtitleTrackID;
+
+// Buffered values set before player.audio exists
 @property(nonatomic, strong) NSNumber *pendingVolume;
 @property(nonatomic, strong) NSNumber *pendingMuted;
 
+// Lifecycle
+@property(nonatomic, assign) BOOL tornDown;
+
 - (instancetype)initWithEmit:(EmitFn)emit user:(void *)user;
+
 @end
 
 @implementation VlcBackend
@@ -56,6 +63,7 @@
       initWithOptions:@[ @"--vout=samplebufferdisplay" ]];
 
   _view = [[PlayerView alloc] initWithFrame:CGRectZero];
+
 #if TARGET_OS_OSX
   _view.wantsLayer = YES;
   _view.layer.backgroundColor = NSColor.blackColor.CGColor;
@@ -65,14 +73,16 @@
 
   _player.drawable = _view;
   _player.delegate = self;
+
   return self;
 }
 
 // ── emit helper ──
 
 - (void)emit:(NSString *)name payload:(id)payload {
-  if (!self.emitFn)
+  if (!self.emitFn || self.tornDown)
     return;
+
   NSError *err = nil;
   NSData *data =
       [NSJSONSerialization dataWithJSONObject:payload
@@ -80,27 +90,62 @@
                                         error:&err];
   if (!data)
     return;
+
   NSString *json = [[NSString alloc] initWithData:data
                                          encoding:NSUTF8StringEncoding];
   if (!json)
     return;
+
   self.emitFn(self.emitUser, name.UTF8String, json.UTF8String);
+}
+
+// ── track helpers ──
+
+- (VLCMediaPlayerTrack *)trackWithId:(NSString *)trackId
+                                  in:(NSArray<VLCMediaPlayerTrack *> *)tracks {
+  for (VLCMediaPlayerTrack *track in tracks) {
+    if ([track.trackId isEqualToString:trackId])
+      return track;
+  }
+  return nil;
+}
+
+// Coalescing onto the next main-queue turn lets VLC finish updating first.
+- (void)refreshTracks {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [self emitTracks];
+  });
 }
 
 // ── props ──
 
 - (void)setProp:(NSString *)name value:(id)value {
+  if (self.tornDown)
+    return;
+
   if ([name isEqualToString:@"src"]) {
     NSString *s = [value isKindOfClass:NSString.class] ? value : nil;
     NSURL *url = s ? [NSURL URLWithString:s] : nil;
+
     if (!url) {
       self.src = nil;
+      self.lastTimeMs = -1;
+      self.lastDurationMs = nil;
+      self.lastSubtitleTrackID = nil;
       [self.player stop];
+      [self emit:@"tracks" payload:@{@"tracks" : @[]}];
       return;
     }
+
     if ([s isEqualToString:self.src])
       return;
+
     self.src = s;
+    self.lastTimeMs = -1;
+    self.lastDurationMs = nil;
+    self.lastSubtitleTrackID = nil;
+
+    [self emit:@"tracks" payload:@{@"tracks" : @[]}];
     self.player.media = [[VLCMedia alloc] initWithURL:url];
     [self.player play];
 
@@ -108,8 +153,10 @@
     NSNumber *v = [value isKindOfClass:NSNumber.class] ? value : nil;
     if (!v)
       return;
+
     int clamped = MAX(0, MIN(200, v.intValue));
     VLCAudio *audio = self.player.audio;
+
     if (audio) {
       audio.volume = clamped;
       [self emitVolumeIfChanged];
@@ -121,7 +168,9 @@
     NSNumber *b = [value isKindOfClass:NSNumber.class] ? value : nil;
     if (!b)
       return;
+
     VLCAudio *audio = self.player.audio;
+
     if (audio) {
       audio.muted = b.boolValue;
       [self emitMutedIfChanged];
@@ -134,7 +183,11 @@
 // ── commands ──
 
 - (void)command:(NSString *)name args:(id)args {
+  if (self.tornDown)
+    return;
+
   NSDictionary *d = [args isKindOfClass:NSDictionary.class] ? args : nil;
+  NSString *trackId = [d[@"id"] isKindOfClass:NSString.class] ? d[@"id"] : nil;
 
   if ([name isEqualToString:@"play"]) {
     [self.player play];
@@ -145,79 +198,88 @@
   } else if ([name isEqualToString:@"seek"]) {
     NSNumber *ms = [d[@"ms"] isKindOfClass:NSNumber.class] ? d[@"ms"] : nil;
     if (ms) {
-      self.player.time = [[VLCTime alloc] initWithInt:(int)ms.intValue];
+      self.player.time = [[VLCTime alloc] initWithInt:ms.intValue];
     }
 
   } else if ([name isEqualToString:@"getTracks"]) {
     [self emitTracks];
 
   } else if ([name isEqualToString:@"audioTrack"]) {
-    NSNumber *idNum = [d[@"id"] isKindOfClass:NSNumber.class] ? d[@"id"] : nil;
-    if (!idNum)
+    if (!trackId)
       return;
-    int trackId = idNum.intValue;
-    NSArray<VLCMediaPlayerTrack *> *tracks = self.player.audioTracks;
-    if (trackId >= 0 && trackId < (int)tracks.count) {
-      tracks[trackId].selectedExclusively = YES;
-    }
-    [self emitTracks];
+
+    [self trackWithId:trackId in:self.player.audioTracks].selectedExclusively =
+        YES;
 
   } else if ([name isEqualToString:@"subtitleTrack"]) {
-    NSNumber *idNum = [d[@"id"] isKindOfClass:NSNumber.class] ? d[@"id"] : nil;
-    if (!idNum)
+    if (!trackId)
       return;
-    int trackId = idNum.intValue;
-    if (trackId == -1) {
+
+    if (trackId.length == 0) { // empty string means "Off"
       [self.player deselectAllTextTracks];
       self.lastSubtitleTrackID = nil;
     } else {
-      NSArray<VLCMediaPlayerTrack *> *tracks = self.player.textTracks;
-      if (trackId >= 0 && trackId < (int)tracks.count) {
-        tracks[trackId].selectedExclusively = YES;
-        self.lastSubtitleTrackID = @(trackId);
-      }
+      VLCMediaPlayerTrack *track = [self trackWithId:trackId
+                                                  in:self.player.textTracks];
+      if (!track)
+        return;
+
+      track.selectedExclusively = YES;
+      self.lastSubtitleTrackID = trackId;
     }
-    [self emitTracks];
 
   } else if ([name isEqualToString:@"subtitles"]) {
-    NSNumber *enNum =
+    NSNumber *enabled =
         [d[@"enabled"] isKindOfClass:NSNumber.class] ? d[@"enabled"] : nil;
-    if (!enNum)
+    if (!enabled)
       return;
-    BOOL enabled = enNum.boolValue;
+
     NSArray<VLCMediaPlayerTrack *> *tracks = self.player.textTracks;
 
-    if (enabled) {
-      NSNumber *lastId = self.lastSubtitleTrackID;
-      if (lastId && lastId.intValue >= 0 &&
-          lastId.intValue < (int)tracks.count) {
-        tracks[lastId.intValue].selectedExclusively = YES;
-      } else if (tracks.count > 0) {
-        tracks[0].selectedExclusively = YES;
-        self.lastSubtitleTrackID = @(0);
-      }
+    if (enabled.boolValue) {
+      VLCMediaPlayerTrack *track = [self trackWithId:self.lastSubtitleTrackID
+                                                  in:tracks]
+                                       ?: tracks.firstObject;
+      track.selectedExclusively = YES;
+      self.lastSubtitleTrackID = track.trackId;
     } else {
-      for (NSUInteger i = 0; i < tracks.count; i++) {
-        if (tracks[i].isSelected) {
-          self.lastSubtitleTrackID = @(i);
+      for (VLCMediaPlayerTrack *track in tracks) {
+        if (track.isSelected) {
+          self.lastSubtitleTrackID = track.trackId;
           break;
         }
       }
       [self.player deselectAllTextTracks];
     }
-    [self emitTracks];
   }
 }
 
+// ── teardown ──
+
 - (void)teardown {
+  if (self.tornDown)
+    return;
+
+  self.tornDown = YES;
+  self.emitFn = NULL;
+  self.emitUser = NULL;
+
   self.player.delegate = nil;
+  self.player.drawable = nil;
   [self.player stop];
+
+  self.player = nil;
+  self.view = nil;
 }
 
 // ── VLCMediaPlayerDelegate ──
 
 - (void)mediaPlayerStateChanged:(VLCMediaPlayerState)newState {
+  if (self.tornDown)
+    return;
+
   NSString *stateStr = nil;
+
   switch (newState) {
   case VLCMediaPlayerStatePlaying:
     stateStr = @"playing";
@@ -234,6 +296,7 @@
   default:
     break;
   }
+
   if (stateStr) {
     [self emit:@"state" payload:@{@"state" : stateStr}];
   }
@@ -242,11 +305,36 @@
   [self emitDurationIfChanged];
   [self emitVolumeIfChanged];
   [self emitMutedIfChanged];
-  [self emitTracks];
+  [self refreshTracks];
+}
+
+- (void)mediaPlayerTrackAdded:(NSString *)trackId
+                     withType:(VLCMediaTrackType)trackType {
+  [self refreshTracks];
+}
+
+- (void)mediaPlayerTrackRemoved:(NSString *)trackId
+                       withType:(VLCMediaTrackType)trackType {
+  [self refreshTracks];
+}
+
+- (void)mediaPlayerTrackUpdated:(NSString *)trackId
+                       withType:(VLCMediaTrackType)trackType {
+  [self refreshTracks];
+}
+
+- (void)mediaPlayerTrackSelected:(VLCMediaTrackType)trackType
+                      selectedId:(NSString *)selectedId
+                    unselectedId:(NSString *)unselectedId {
+  [self refreshTracks];
 }
 
 - (void)mediaPlayerTimeChanged:(NSNotification *)aNotification {
+  if (self.tornDown)
+    return;
+
   int ms = self.player.time.intValue;
+
   if (ms >= 0 && ms != self.lastTimeMs) {
     self.lastTimeMs = ms;
     [self emit:@"currentTime" payload:@{@"ms" : @(ms)}];
@@ -259,10 +347,12 @@
   VLCAudio *audio = self.player.audio;
   if (!audio)
     return;
+
   if (self.pendingVolume) {
     audio.volume = self.pendingVolume.intValue;
     self.pendingVolume = nil;
   }
+
   if (self.pendingMuted) {
     audio.muted = self.pendingMuted.boolValue;
     self.pendingMuted = nil;
@@ -270,24 +360,23 @@
 }
 
 - (void)emitTracks {
+  if (self.tornDown)
+    return;
+
   NSMutableArray *tracks = [NSMutableArray array];
 
-  NSArray<VLCMediaPlayerTrack *> *audioTracks = self.player.audioTracks;
-  for (NSUInteger i = 0; i < audioTracks.count; i++) {
-    VLCMediaPlayerTrack *track = audioTracks[i];
+  for (VLCMediaPlayerTrack *track in self.player.audioTracks) {
     [tracks addObject:@{
-      @"id" : @(i),
+      @"id" : track.trackId,
       @"type" : @"audio",
       @"title" : track.trackName ?: @"",
       @"selected" : @(track.isSelected),
     }];
   }
 
-  NSArray<VLCMediaPlayerTrack *> *textTracks = self.player.textTracks;
-  for (NSUInteger i = 0; i < textTracks.count; i++) {
-    VLCMediaPlayerTrack *track = textTracks[i];
+  for (VLCMediaPlayerTrack *track in self.player.textTracks) {
     [tracks addObject:@{
-      @"id" : @(i),
+      @"id" : track.trackId,
       @"type" : @"sub",
       @"title" : track.trackName ?: @"",
       @"selected" : @(track.isSelected),
@@ -301,9 +390,11 @@
   VLCTime *length = self.player.media.length;
   if (!length || length.intValue <= 0)
     return;
+
   int ms = length.intValue;
   if (self.lastDurationMs && self.lastDurationMs.intValue == ms)
     return;
+
   self.lastDurationMs = @(ms);
   [self emit:@"duration" payload:@{@"ms" : @(ms)}];
 }
@@ -312,6 +403,7 @@
   VLCAudio *audio = self.player.audio;
   if (!audio)
     return;
+
   if (!self.lastVolume || self.lastVolume.intValue != audio.volume) {
     self.lastVolume = @(audio.volume);
     [self emit:@"volume" payload:@{@"volume" : @(audio.volume)}];
@@ -322,6 +414,7 @@
   VLCAudio *audio = self.player.audio;
   if (!audio)
     return;
+
   if (!self.lastMuted || self.lastMuted.boolValue != audio.muted) {
     self.lastMuted = @(audio.muted);
     [self emit:@"muted" payload:@{@"muted" : @(audio.muted)}];
@@ -331,23 +424,28 @@
 @end
 
 // ─────────────────────────────────────────────────────────────
-// JSON parsing (mirrors the Swift `parse(_:)`)
+// JSON parsing
 // ─────────────────────────────────────────────────────────────
 
 static id parseJSON(const char *json) {
   if (!json)
     return nil;
+
   NSString *s = [NSString stringWithUTF8String:json];
   if (!s)
     return nil;
+
   NSData *data = [s dataUsingEncoding:NSUTF8StringEncoding];
   NSError *err = nil;
+
   id value =
       [NSJSONSerialization JSONObjectWithData:data
                                       options:NSJSONReadingFragmentsAllowed
                                         error:&err];
+
   if ([value isKindOfClass:NSNull.class])
     return nil;
+
   return value;
 }
 
@@ -358,6 +456,7 @@ static id parseJSON(const char *json) {
 void *dester_player_new(const char *kind, EmitFn emit, void *user) {
   if (!kind || strcmp(kind, "vlc") != 0)
     return NULL;
+
   VlcBackend *backend = [[VlcBackend alloc] initWithEmit:emit user:user];
   return (__bridge_retained void *)backend;
 }
@@ -365,6 +464,7 @@ void *dester_player_new(const char *kind, EmitFn emit, void *user) {
 void *dester_player_view(void *h) {
   if (!h)
     return NULL;
+
   VlcBackend *b = (__bridge VlcBackend *)h;
   return (__bridge void *)b.view;
 }
@@ -372,6 +472,7 @@ void *dester_player_view(void *h) {
 void dester_player_set_prop(void *h, const char *name, const char *json) {
   if (!h || !name)
     return;
+
   VlcBackend *b = (__bridge VlcBackend *)h;
   [b setProp:[NSString stringWithUTF8String:name] value:parseJSON(json)];
 }
@@ -379,6 +480,7 @@ void dester_player_set_prop(void *h, const char *name, const char *json) {
 void dester_player_command(void *h, const char *name, const char *json) {
   if (!h || !name)
     return;
+
   VlcBackend *b = (__bridge VlcBackend *)h;
   [b command:[NSString stringWithUTF8String:name] args:parseJSON(json)];
 }
@@ -386,7 +488,7 @@ void dester_player_command(void *h, const char *name, const char *json) {
 void dester_player_free(void *h) {
   if (!h)
     return;
+
   VlcBackend *b = (__bridge_transfer VlcBackend *)h;
   [b teardown];
-  // ARC releases `b` here
 }

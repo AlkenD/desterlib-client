@@ -12,7 +12,7 @@ import { Window } from "nsh/desktop";
 type PlayerState = "playing" | "paused" | "stopped" | "error";
 
 type Track = {
-  id: number;
+  id: string;
   type: "audio" | "sub";
   title: string;
   lang?: string;
@@ -50,6 +50,9 @@ function App() {
   const tracks = signal<Track[]>([]);
   const dialog = signal<"audio" | "sub" | null>(null);
 
+  const hasSubtitle = () =>
+    tracks().some((t) => t.type === "sub" && t.selected);
+
   return (
     <View class="flex-1">
       <VlcPlayer
@@ -61,7 +64,9 @@ function App() {
         onCurrentTime={(e) => currentTime.set(e.ms)}
         onDuration={(e) => duration.set(e.ms)}
         onMuted={(e) => muted.set(e.muted)}
-        onTracks={(e) => tracks.set(e.tracks)}
+        onTracks={(e) => {
+          tracks.set(e.tracks);
+        }}
       />
 
       <View
@@ -116,13 +121,11 @@ function App() {
           <Text>Subtitles</Text>
         </View>
       </View>
+
       {dialog() && (
         <View
           class="absolute inset-0 items-center justify-center"
-          style={{
-            backgroundColor: "rgba(0,0,0,0.7)",
-            zIndex: 100,
-          }}
+          style={{ backgroundColor: "rgba(0,0,0,0.7)", zIndex: 100 }}
           onPress={() => dialog.set(null)}
         >
           <View
@@ -141,12 +144,9 @@ function App() {
               {dialog() === "sub" && (
                 <View
                   class="p-3"
-                  onPress={() => {
-                    player?.command("subtitleTrack", { id: -1 });
-                    dialog.set(null);
-                  }}
+                  onPress={() => player?.command("subtitleTrack", { id: "" })}
                 >
-                  <Text>Off</Text>
+                  <Text>{hasSubtitle() ? "Off" : "✓ Off"}</Text>
                 </View>
               )}
 
@@ -155,13 +155,12 @@ function App() {
                 .map((track) => (
                   <View
                     class="p-3"
-                    onPress={() => {
+                    onPress={() =>
                       player?.command(
-                        dialog() === "audio" ? "audioTrack" : "subtitleTrack",
+                        track.type === "audio" ? "audioTrack" : "subtitleTrack",
                         { id: track.id },
-                      );
-                      dialog.set(null);
-                    }}
+                      )
+                    }
                   >
                     <Text>
                       {track.selected ? "✓ " : ""}

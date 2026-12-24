@@ -169,6 +169,10 @@ impl Player {
     }
 
     fn command_inner(&mut self, name: &str, args: &JsonValue) {
+        if name == "audioTrack" || name == "subtitleTrack" {
+            println!("[TRACK][RUST] Command: {name} {args}");
+        }
+
         let c_name = CString::new(name)
             .unwrap_or_else(|_| panic!("command: name {name:?} contains a NUL byte"));
 

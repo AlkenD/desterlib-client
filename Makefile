@@ -7,4 +7,4 @@ ios-device:
 	./scripts/ios-device.sh
 
 macos:
-	nsh run
+	nsh run -v
