@@ -1,0 +1,98 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ENTRY: App.tsx
+  VLC_VERSION: "3.0.23"
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: windows }
+          - { os: macos-latest, target: macos }
+          - { os: ubuntu-24.04, target: linux }
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang \
+            libgtk-4-dev libwebkitgtk-6.0-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libvlc-dev vlc-plugin-base
+
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: nsh
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Show versions
+        run: |
+          rustc --version
+          cargo --version
+          nsh --version
+
+      - name: Package
+        run: nsh package ${{ env.ENTRY }} --target ${{ matrix.target }}
+
+      - name: Bundle libVLC (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\vlc.zip"
+          $url = "https://download.videolan.org/pub/videolan/vlc/$env:VLC_VERSION/win64/vlc-$env:VLC_VERSION-win64.zip"
+          curl.exe -fL --retry 3 -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "VLC download failed" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\vlc"
+          $src = "$env:RUNNER_TEMP\vlc\vlc-$env:VLC_VERSION"
+
+          $apps = Get-ChildItem .nsh\out -Directory
+          if (-not $apps) { throw "No packaged app found in .nsh\out" }
+          foreach ($app in $apps) {
+            $dest = Join-Path $app.FullName "vlc"
+            New-Item -ItemType Directory -Force $dest | Out-Null
+            Copy-Item "$src\libvlc.dll", "$src\libvlccore.dll" $dest
+            Copy-Item "$src\plugins" $dest -Recurse
+          }
+          # nsh's zip and installer were made before VLC was added
+          Remove-Item .nsh\out\*.zip, .nsh\out\*-setup.exe -ErrorAction SilentlyContinue
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: dester-${{ matrix.target }}
+          path: .nsh/out/
+          include-hidden-files: true
+          if-no-files-found: error
