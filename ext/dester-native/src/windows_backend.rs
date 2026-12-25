@@ -1,7 +1,9 @@
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CStr, CString, OsStr, c_char, c_void},
+    os::windows::ffi::OsStrExt,
     path::PathBuf,
     rc::Rc,
+    sync::atomic::{AtomicI64, Ordering},
 };
 
 use libloading::Library;
@@ -9,19 +11,20 @@ use nsh_platform_windows::{ComponentContext, Components, NativeComponent, Window
 use serde_json::{Value as JsonValue, json};
 use windows::{
     Win32::{
-        Foundation::HWND,
-        System::LibraryLoader::GetModuleHandleW,
+        Foundation::{HINSTANCE, HWND},
+        System::LibraryLoader::{GetModuleHandleW, SetDllDirectoryW},
         UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
             WS_POPUP,
         },
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 
 type Instance = *mut c_void;
 type Media = *mut c_void;
 type MediaPlayer = *mut c_void;
+type EventManager = *mut c_void;
 
 type New = unsafe extern "C" fn(i32, *const *const c_char) -> Instance;
 type ReleaseInstance = unsafe extern "C" fn(Instance);
@@ -34,18 +37,19 @@ type PlayerSetHwnd = unsafe extern "C" fn(MediaPlayer, *mut c_void);
 type PlayerPlay = unsafe extern "C" fn(MediaPlayer) -> i32;
 type PlayerPause = unsafe extern "C" fn(MediaPlayer);
 type PlayerStop = unsafe extern "C" fn(MediaPlayer);
-type PlayerIsPlaying = unsafe extern "C" fn(MediaPlayer) -> i32;
-type PlayerGetTime = unsafe extern "C" fn(MediaPlayer) -> i64;
-type PlayerGetLength = unsafe extern "C" fn(MediaPlayer) -> i64;
 type PlayerSetTime = unsafe extern "C" fn(MediaPlayer, i64);
-type AudioGetVolume = unsafe extern "C" fn(MediaPlayer) -> i32;
 type AudioSetVolume = unsafe extern "C" fn(MediaPlayer, i32) -> i32;
-type AudioGetMute = unsafe extern "C" fn(MediaPlayer) -> i32;
 type AudioSetMute = unsafe extern "C" fn(MediaPlayer, i32);
+
 type TrackDescription = unsafe extern "C" fn(MediaPlayer) -> *mut TrackDescriptionNode;
 type TrackGet = unsafe extern "C" fn(MediaPlayer) -> i32;
 type TrackSet = unsafe extern "C" fn(MediaPlayer, i32) -> i32;
 type TrackListRelease = unsafe extern "C" fn(*mut TrackDescriptionNode);
+
+type PlayerEventManager = unsafe extern "C" fn(MediaPlayer) -> EventManager;
+type EventCallback = unsafe extern "C" fn(*const LibVlcEvent, *mut c_void);
+type EventAttach = unsafe extern "C" fn(EventManager, i32, EventCallback, *mut c_void) -> i32;
+type EventDetach = unsafe extern "C" fn(EventManager, i32, EventCallback, *mut c_void);
 
 #[repr(C)]
 struct TrackDescriptionNode {
@@ -53,6 +57,44 @@ struct TrackDescriptionNode {
     name: *mut c_char,
     next: *mut TrackDescriptionNode,
 }
+
+#[repr(C)]
+struct LibVlcEvent {
+    event_type: i32,
+    _object: *mut c_void,
+    data: EventData,
+}
+
+#[repr(C)]
+union EventData {
+    time: TimeEvent,
+    length: TimeEvent,
+    _alignment: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TimeEvent {
+    value: i64,
+}
+
+const VLC_EVENT_PLAYING: i32 = 0x104;
+const VLC_EVENT_PAUSED: i32 = 0x105;
+const VLC_EVENT_STOPPED: i32 = 0x106;
+const VLC_EVENT_END_REACHED: i32 = 0x109;
+const VLC_EVENT_ERROR: i32 = 0x10A;
+const VLC_EVENT_TIME_CHANGED: i32 = 0x10B;
+const VLC_EVENT_LENGTH_CHANGED: i32 = 0x111;
+
+const VLC_EVENTS: [i32; 7] = [
+    VLC_EVENT_PLAYING,
+    VLC_EVENT_PAUSED,
+    VLC_EVENT_STOPPED,
+    VLC_EVENT_END_REACHED,
+    VLC_EVENT_ERROR,
+    VLC_EVENT_TIME_CHANGED,
+    VLC_EVENT_LENGTH_CHANGED,
+];
 
 struct Api {
     _library: Library,
@@ -67,13 +109,8 @@ struct Api {
     player_play: PlayerPlay,
     player_pause: PlayerPause,
     player_stop: PlayerStop,
-    player_is_playing: PlayerIsPlaying,
-    player_get_time: PlayerGetTime,
-    player_get_length: PlayerGetLength,
     player_set_time: PlayerSetTime,
-    audio_get_volume: AudioGetVolume,
     audio_set_volume: AudioSetVolume,
-    audio_get_mute: AudioGetMute,
     audio_set_mute: AudioSetMute,
     audio_get_tracks: TrackDescription,
     audio_get_track: TrackGet,
@@ -82,6 +119,9 @@ struct Api {
     video_get_track: TrackGet,
     video_set_track: TrackSet,
     track_list_release: TrackListRelease,
+    player_event_manager: PlayerEventManager,
+    event_attach: EventAttach,
+    event_detach: EventDetach,
 }
 
 impl Api {
@@ -98,6 +138,18 @@ impl Api {
 
     fn load() -> Self {
         let dll = find_runtime_file("libvlc.dll");
+        let runtime_dir = dll.parent().expect("LibVLC DLL has no parent directory");
+
+        let wide: Vec<u16> = OsStr::new(runtime_dir)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            SetDllDirectoryW(PCWSTR(wide.as_ptr()))
+                .expect("Failed to configure LibVLC DLL search directory");
+        }
+
         let library = unsafe {
             Library::new(&dll).unwrap_or_else(|e| panic!("Cannot load {}: {e}", dll.display()))
         };
@@ -115,13 +167,8 @@ impl Api {
                 player_play: Self::load_symbol(&library, b"libvlc_media_player_play\0"),
                 player_pause: Self::load_symbol(&library, b"libvlc_media_player_pause\0"),
                 player_stop: Self::load_symbol(&library, b"libvlc_media_player_stop\0"),
-                player_is_playing: Self::load_symbol(&library, b"libvlc_media_player_is_playing\0"),
-                player_get_time: Self::load_symbol(&library, b"libvlc_media_player_get_time\0"),
-                player_get_length: Self::load_symbol(&library, b"libvlc_media_player_get_length\0"),
                 player_set_time: Self::load_symbol(&library, b"libvlc_media_player_set_time\0"),
-                audio_get_volume: Self::load_symbol(&library, b"libvlc_audio_get_volume\0"),
                 audio_set_volume: Self::load_symbol(&library, b"libvlc_audio_set_volume\0"),
-                audio_get_mute: Self::load_symbol(&library, b"libvlc_audio_get_mute\0"),
                 audio_set_mute: Self::load_symbol(&library, b"libvlc_audio_set_mute\0"),
                 audio_get_tracks: Self::load_symbol(
                     &library,
@@ -139,6 +186,12 @@ impl Api {
                     &library,
                     b"libvlc_track_description_list_release\0",
                 ),
+                player_event_manager: Self::load_symbol(
+                    &library,
+                    b"libvlc_media_player_event_manager\0",
+                ),
+                event_attach: Self::load_symbol(&library, b"libvlc_event_attach\0"),
+                event_detach: Self::load_symbol(&library, b"libvlc_event_detach\0"),
                 _library: library,
             }
         }
@@ -163,9 +216,14 @@ fn find_runtime_file(file: &str) -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     candidates.push(manifest.join("../../vendor/windows/x86_64").join(file));
 
-    candidates.into_iter().find(|path| path.is_file()).unwrap_or_else(|| {
-        panic!("Could not find {file}. Place the LibVLC runtime beside the app or in its vlc/ folder.")
-    })
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "Could not find {file}. Place the LibVLC runtime beside the app or in its vlc/ folder."
+            )
+        })
 }
 
 pub fn register(components: &Components) {
@@ -175,16 +233,75 @@ pub fn register(components: &Components) {
     );
 }
 
+struct EventState {
+    ctx: ComponentContext,
+    last_time: AtomicI64,
+    last_duration: AtomicI64,
+}
+
+impl EventState {
+    fn new(ctx: ComponentContext) -> Self {
+        Self {
+            ctx,
+            last_time: AtomicI64::new(-1),
+            last_duration: AtomicI64::new(-1),
+        }
+    }
+
+    fn reset(&self) {
+        self.last_time.store(-1, Ordering::Relaxed);
+        self.last_duration.store(-1, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C" fn vlc_event_callback(event: *const LibVlcEvent, user_data: *mut c_void) {
+    if event.is_null() || user_data.is_null() {
+        return;
+    }
+
+    let state = unsafe { &*(user_data as *const EventState) };
+    let event = unsafe { &*event };
+
+    match event.event_type {
+        VLC_EVENT_PLAYING => {
+            state.ctx.emit("state", json!({ "state": "playing" }));
+        }
+        VLC_EVENT_PAUSED => {
+            state.ctx.emit("state", json!({ "state": "paused" }));
+        }
+        VLC_EVENT_STOPPED | VLC_EVENT_END_REACHED => {
+            state.ctx.emit("state", json!({ "state": "stopped" }));
+        }
+        VLC_EVENT_ERROR => {
+            state.ctx.emit("state", json!({ "state": "error" }));
+        }
+        VLC_EVENT_TIME_CHANGED => {
+            let ms = unsafe { event.data.time.value };
+
+            if ms >= 0 && state.last_time.swap(ms, Ordering::Relaxed) != ms {
+                state.ctx.emit("currentTime", json!({ "ms": ms }));
+            }
+        }
+        VLC_EVENT_LENGTH_CHANGED => {
+            let ms = unsafe { event.data.length.value };
+
+            if ms >= 0 && state.last_duration.swap(ms, Ordering::Relaxed) != ms {
+                state.ctx.emit("duration", json!({ "ms": ms }));
+            }
+        }
+        _ => {}
+    }
+}
+
 struct Player {
     ctx: ComponentContext,
     hwnd: HWND,
     api: Api,
     instance: Instance,
     player: MediaPlayer,
+    event_manager: EventManager,
+    event_state: Box<EventState>,
     src: Option<String>,
-    last_time: i64,
-    last_duration: i64,
-    last_playing: Option<bool>,
     volume: i32,
     muted: bool,
 }
@@ -203,20 +320,32 @@ impl Player {
                 1,
                 None,
                 None,
-                GetModuleHandleW(None).ok(),
+                GetModuleHandleW(None)
+                    .ok()
+                    .map(|module| HINSTANCE(module.0)),
                 None,
             )
             .expect("Cannot create VLC child window")
         };
 
         let api = Api::load();
-        let plugin_dir = find_runtime_file("plugins")
+
+        let plugin_dir = find_runtime_file("libvlc.dll")
             .parent()
-            .unwrap()
+            .expect("LibVLC DLL has no parent directory")
             .join("plugins");
-        let plugin_arg = CString::new(format!("--plugin-path={}", plugin_dir.display())).unwrap();
+
+        if !plugin_dir.is_dir() {
+            panic!(
+                "LibVLC plugin directory not found: {}",
+                plugin_dir.display()
+            );
+        }
+
         let title_arg = CString::new("--no-video-title-show").unwrap();
-        let args = [plugin_arg.as_ptr(), title_arg.as_ptr()];
+        let cache_arg = CString::new("--no-plugins-cache").unwrap();
+
+        let args = [title_arg.as_ptr(), cache_arg.as_ptr()];
 
         let instance = unsafe { (api.new)(args.len() as i32, args.as_ptr()) };
         assert!(!instance.is_null(), "libvlc_new failed");
@@ -224,7 +353,43 @@ impl Player {
         let player = unsafe { (api.player_new)(instance) };
         assert!(!player.is_null(), "libvlc_media_player_new failed");
 
-        unsafe { (api.player_set_hwnd)(player, hwnd.0 as *mut c_void) };
+        unsafe {
+            (api.player_set_hwnd)(player, hwnd.0 as *mut c_void);
+        }
+
+        let event_manager = unsafe { (api.player_event_manager)(player) };
+        assert!(!event_manager.is_null(), "Cannot get LibVLC event manager");
+
+        let event_state = Box::new(EventState::new(ctx.clone()));
+
+        let user_data = (&*event_state as *const EventState)
+            .cast_mut()
+            .cast::<c_void>();
+
+        let mut attached = Vec::new();
+
+        for event_type in VLC_EVENTS {
+            let result = unsafe {
+                (api.event_attach)(event_manager, event_type, vlc_event_callback, user_data)
+            };
+
+            if result != 0 {
+                for attached_type in attached {
+                    unsafe {
+                        (api.event_detach)(
+                            event_manager,
+                            attached_type,
+                            vlc_event_callback,
+                            user_data,
+                        );
+                    }
+                }
+
+                panic!("Failed to attach LibVLC event: {event_type}");
+            }
+
+            attached.push(event_type);
+        }
 
         Self {
             ctx,
@@ -232,10 +397,9 @@ impl Player {
             api,
             instance,
             player,
+            event_manager,
+            event_state,
             src: None,
-            last_time: -1,
-            last_duration: -1,
-            last_playing: None,
             volume: 100,
             muted: false,
         }
@@ -245,42 +409,18 @@ impl Player {
         self.ctx.emit(name, value);
     }
 
-    fn emit_state(&mut self) {
-        let playing = unsafe { (self.api.player_is_playing)(self.player) != 0 };
-        if self.last_playing == Some(playing) {
-            return;
-        }
-        self.last_playing = Some(playing);
-        self.emit(
-            "state",
-            json!({ "state": if playing { "playing" } else { "paused" } }),
-        );
-    }
-
-    fn emit_position(&mut self) {
-        let time = unsafe { (self.api.player_get_time)(self.player) };
-        let duration = unsafe { (self.api.player_get_length)(self.player) };
-
-        if time >= 0 && time != self.last_time {
-            self.last_time = time;
-            self.emit("currentTime", json!({ "ms": time }));
-        }
-
-        if duration >= 0 && duration != self.last_duration {
-            self.last_duration = duration;
-            self.emit("duration", json!({ "ms": duration }));
-        }
-    }
-
     fn load(&mut self, src: &str) {
         let Ok(uri) = CString::new(src) else {
             return;
         };
 
+        self.event_state.reset();
+
         unsafe {
             (self.api.player_stop)(self.player);
 
             let media = (self.api.media_new_location)(self.instance, uri.as_ptr());
+
             if media.is_null() {
                 self.emit("state", json!({ "state": "error" }));
                 return;
@@ -292,9 +432,6 @@ impl Player {
         }
 
         self.src = Some(src.to_owned());
-        self.last_time = -1;
-        self.last_duration = -1;
-        self.last_playing = None;
     }
 
     fn tracks(&self) {
@@ -304,21 +441,26 @@ impl Player {
             let audio_selected = (self.api.audio_get_track)(self.player);
             let audio = (self.api.audio_get_tracks)(self.player);
             let mut item = audio;
+
             while !item.is_null() {
                 let track = &*item;
+
                 let title = if track.name.is_null() {
                     String::new()
                 } else {
                     CStr::from_ptr(track.name).to_string_lossy().into_owned()
                 };
+
                 result.push(json!({
                     "id": track.id,
                     "type": "audio",
                     "title": title,
                     "selected": track.id == audio_selected
                 }));
+
                 item = track.next;
             }
+
             if !audio.is_null() {
                 (self.api.track_list_release)(audio);
             }
@@ -326,21 +468,26 @@ impl Player {
             let subtitle_selected = (self.api.video_get_track)(self.player);
             let subtitles = (self.api.video_get_tracks)(self.player);
             let mut item = subtitles;
+
             while !item.is_null() {
                 let track = &*item;
+
                 let title = if track.name.is_null() {
                     String::new()
                 } else {
                     CStr::from_ptr(track.name).to_string_lossy().into_owned()
                 };
+
                 result.push(json!({
                     "id": track.id,
                     "type": "sub",
                     "title": title,
                     "selected": track.id == subtitle_selected
                 }));
+
                 item = track.next;
             }
+
             if !subtitles.is_null() {
                 (self.api.track_list_release)(subtitles);
             }
@@ -363,10 +510,10 @@ impl NativeComponent for Player {
     }
 
     fn window_placed(&mut self, at: Option<WindowPlacement>) {
-        // NSH owns the child window's size, position, and visibility.
         if at.is_none() {
-            unsafe { (self.api.player_pause)(self.player) };
-            self.last_playing = None;
+            unsafe {
+                (self.api.player_pause)(self.player);
+            }
         }
     }
 
@@ -374,11 +521,15 @@ impl NativeComponent for Player {
         match name {
             "src" => {
                 let src = value.and_then(JsonValue::as_str);
+
                 if src != self.src.as_deref() {
                     if let Some(src) = src {
                         self.load(src);
                     } else {
-                        unsafe { (self.api.player_stop)(self.player) };
+                        unsafe {
+                            (self.api.player_stop)(self.player);
+                        }
+
                         self.src = None;
                         self.emit("state", json!({ "state": "stopped" }));
                     }
@@ -387,14 +538,22 @@ impl NativeComponent for Player {
             "volume" => {
                 if let Some(volume) = value.and_then(JsonValue::as_f64) {
                     self.volume = volume.round().clamp(0.0, 100.0) as i32;
-                    unsafe { (self.api.audio_set_volume)(self.player, self.volume) };
+
+                    unsafe {
+                        (self.api.audio_set_volume)(self.player, self.volume);
+                    }
+
                     self.emit("volume", json!({ "volume": self.volume }));
                 }
             }
             "muted" => {
                 if let Some(muted) = value.and_then(JsonValue::as_bool) {
                     self.muted = muted;
-                    unsafe { (self.api.audio_set_mute)(self.player, muted as i32) };
+
+                    unsafe {
+                        (self.api.audio_set_mute)(self.player, muted as i32);
+                    }
+
                     self.emit("muted", json!({ "muted": muted }));
                 }
             }
@@ -406,47 +565,49 @@ impl NativeComponent for Player {
         match name {
             "play" => {
                 let result = unsafe { (self.api.player_play)(self.player) };
-                if result == 0 {
-                    self.last_playing = None;
-                    self.emit_state();
-                    self.emit_position();
-                } else {
+
+                if result != 0 {
                     self.emit("state", json!({ "state": "error" }));
                 }
             }
-            "pause" => {
-                unsafe { (self.api.player_pause)(self.player) };
-                self.last_playing = None;
-                self.emit("state", json!({ "state": "paused" }));
-            }
-            "stop" => {
-                unsafe { (self.api.player_stop)(self.player) };
-                self.last_playing = None;
-                self.emit("state", json!({ "state": "stopped" }));
-            }
+            "pause" => unsafe {
+                (self.api.player_pause)(self.player);
+            },
+            "stop" => unsafe {
+                (self.api.player_stop)(self.player);
+            },
             "seek" => {
                 if let Some(ms) = args.get("ms").and_then(JsonValue::as_i64) {
-                    unsafe { (self.api.player_set_time)(self.player, ms) };
-                    self.last_time = -1;
-                    self.emit_position();
+                    unsafe {
+                        (self.api.player_set_time)(self.player, ms);
+                    }
                 }
             }
             "getTracks" => self.tracks(),
             "audioTrack" => {
                 if let Some(id) = Self::arg_id(args) {
-                    unsafe { (self.api.audio_set_track)(self.player, id) };
+                    unsafe {
+                        (self.api.audio_set_track)(self.player, id);
+                    }
+
                     self.tracks();
                 }
             }
             "subtitleTrack" => {
                 if let Some(id) = Self::arg_id(args) {
-                    unsafe { (self.api.video_set_track)(self.player, id) };
+                    unsafe {
+                        (self.api.video_set_track)(self.player, id);
+                    }
+
                     self.tracks();
                 }
             }
             "subtitles" => {
                 if args.get("enabled").and_then(JsonValue::as_bool) == Some(false) {
-                    unsafe { (self.api.video_set_track)(self.player, -1) };
+                    unsafe {
+                        (self.api.video_set_track)(self.player, -1);
+                    }
+
                     self.tracks();
                 }
             }
@@ -457,10 +618,24 @@ impl NativeComponent for Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        let user_data = (&*self.event_state as *const EventState)
+            .cast_mut()
+            .cast::<c_void>();
+
         unsafe {
+            for event_type in VLC_EVENTS {
+                (self.api.event_detach)(
+                    self.event_manager,
+                    event_type,
+                    vlc_event_callback,
+                    user_data,
+                );
+            }
+
             (self.api.player_stop)(self.player);
             (self.api.player_release)(self.player);
             (self.api.release_instance)(self.instance);
+
             let _ = DestroyWindow(self.hwnd);
         }
     }

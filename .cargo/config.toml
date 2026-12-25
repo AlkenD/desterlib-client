@@ -1,4 +1,4 @@
-[build]
+[target.'cfg(target_os = "macos")']
 rustflags = [
     "-C",
     "link-arg=-Wl,-rpath,vendor/VLCKit.xcframework/macos-arm64_x86_64",

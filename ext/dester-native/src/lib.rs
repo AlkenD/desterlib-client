@@ -6,6 +6,9 @@ mod apple;
 #[cfg(target_os = "android")]
 mod android;
 
+#[cfg(target_os = "windows")]
+mod windows_backend;
+
 #[native_module("dester/native")]
 fn native(_registry: &mut Registry) {}
 
@@ -30,5 +33,5 @@ fn components(components: &nsh::Components) {
 #[cfg(target_os = "windows")]
 #[native_components(windows)]
 fn components(components: &nsh_platform_windows::Components) {
-    windows::register(components);
+    windows_backend::register(components);
 }

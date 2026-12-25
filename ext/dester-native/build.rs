@@ -42,7 +42,7 @@ fn main() {
                 );
             }
 
-            println!("cargo:rerun-if-changed=../../vendor/windows/x86_64");
+            build_windows();
         }
 
         // Linux backend will use the system/bundled LibVLC runtime.
@@ -85,4 +85,13 @@ fn build_apple(platform: &str, slice: &str, is_ios: bool) {
         println!("cargo:rustc-link-lib=framework=UIKit");
         println!("cargo:rustc-link-arg=-ObjC");
     }
+}
+
+fn build_windows() {
+    println!("cargo:rerun-if-changed=windows");
+
+    println!("cargo:rustc-link-lib=d3d11");
+    println!("cargo:rustc-link-lib=dxgi");
+    println!("cargo:rustc-link-lib=dcomp");
+    println!("cargo:rustc-link-lib=dxguid");
 }
